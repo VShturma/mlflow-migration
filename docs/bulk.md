@@ -480,15 +480,14 @@ import-prompts --input-dir out/prompts
 Export/import skills from the MLflow Skill Registry (MLflow 3.18.0+).
 
 **Notes:**
-* Skill Registry support requires MLflow 3.18.0 or higher. The export/import will be skipped with a warning message if the MLflow version doesn't support skills.
+* Skill Registry support requires MLflow 3.18.0 or higher, on both the client and the tracking server. `export-all` skips skills with a warning on an older version; `export-skills` and `import-skills` exit 1.
 * `export-all` also exports all skills to the `skills` subdirectory of its output directory. Import them with `import-skills --input-dir out/skills`.
 * With `--alias` (e.g. `--alias champion`) only the version the alias points to is exported for each skill, and skills without the alias are skipped. Importing sets the alias on the imported version. See [promoting a version](single.md#promoting-a-version-to-another-environment).
 * Without `--alias`, all versions of each skill are exported together with the skill's description, icons, tags and aliases. See [Skill Tools](single.md#skill-tools) for the export format and how version content is handled.
 * A skill scoped to an organization is written as `@organization/name` and is exported to the directory `organization__name`.
 * `export-skills` and `import-skills` exit 1 if any skill failed; the summary file (`skills_summary.json`, `import_summary.json`) lists the failed skills. A skill listed twice is exported once, and an empty list or skill file is an error.
 * `skills_summary.json` lists the skill directories of the export, and `import-skills` imports only those: skills left in the directory by an earlier export are skipped with a warning.
-* A tracking server older than MLflow 3.18.0 has no skill registry: `export-skills` fails, and `export-all` skips skills with a warning.
-* `export-all` still exports everything else when skills fail, then exits 1; its manifest records the skill summary and `skills_complete: false`. `import-all` imports models only, so import skills separately with `import-skills`.
+* `export-all` exits 1 if a skill it found failed to export, after exporting everything else; its manifest records the skill summary, `skills_complete: false` and the failed skills. If the skill registry cannot be read at all (an older server, a refused request), `export-all` only warns, as it does for prompts, and records `skills_complete: false`. `import-all` imports models only, so import skills separately with `import-skills`.
 
 ### Export skills
 

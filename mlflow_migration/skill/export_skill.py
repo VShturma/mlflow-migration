@@ -12,6 +12,7 @@ import os
 import sys
 import posixpath
 import shutil
+import tempfile
 import threading
 from urllib.parse import unquote, urlsplit
 import click
@@ -25,6 +26,7 @@ from mlflow_migration.common.version_utils import has_skill_support, log_version
 from mlflow_migration.common.skill_utils import (
     SKILL_FILE,
     format_skill_identity,
+    parse_skill_identity,
     search_all_skill_versions,
     skill_not_supported_message,
 )
@@ -87,44 +89,50 @@ def export_skill(
             )
 
         os.makedirs(output_dir, exist_ok=True)
-        # A re-export into the same directory must not keep an earlier export's versions or
-        # skill.json (written last, so a failed export leaves none). Only a directory that
-        # holds an earlier skill export is cleared: anything else is left alone.
-        stale = os.path.join(output_dir, SKILL_FILE)
-        if os.path.isfile(stale):
-            shutil.rmtree(os.path.join(output_dir, "versions"), ignore_errors=True)
-            os.remove(stale)
-        versions_info = [
-            _export_version(mlflow_client, version, output_dir, identity)
-            for version in versions
-        ]
+        earlier_export = os.path.isfile(os.path.join(output_dir, SKILL_FILE))
+        if not earlier_export and os.path.exists(os.path.join(output_dir, "versions")):
+            raise Exception(
+                f"Output directory '{output_dir}' has a 'versions' directory that is not part "
+                "of a skill export"
+            )
+        # The export is built in a staging directory beside the output and moved into place
+        # only once complete, so a failed re-export leaves an earlier export as it was.
+        staging = tempfile.mkdtemp(prefix=".skill-export-", dir=output_dir)
+        try:
+            versions_info = [
+                _export_version(mlflow_client, version, staging, identity)
+                for version in versions
+            ]
 
-        skill_info = {
-            "name": skill.name,
-            "organization": skill.organization or "",
-            "description": skill.description,
-            "icons": skill.icons,
-            "workspace": skill.workspace,
-            "status": _to_str(skill.status),
-            "tags": dict(skill.tags) if skill.tags else {},
-            "aliases": aliases,
-            "latest_version": skill.latest_version,
-            "source_type": _to_str(skill.source_type),
-            "created_by": skill.created_by,
-            "last_updated_by": skill.last_updated_by,
-            "creation_timestamp": skill.creation_timestamp,
-            "last_updated_timestamp": skill.last_updated_timestamp,
-            "versions": versions_info,
-        }
-        adjust_timestamps(skill_info, _TIMESTAMP_KEYS)
+            skill_info = {
+                "name": skill.name,
+                "organization": skill.organization or "",
+                "description": skill.description,
+                "icons": skill.icons,
+                "workspace": skill.workspace,
+                "status": _to_str(skill.status),
+                "tags": dict(skill.tags) if skill.tags else {},
+                "aliases": aliases,
+                "latest_version": skill.latest_version,
+                "source_type": _to_str(skill.source_type),
+                "created_by": skill.created_by,
+                "last_updated_by": skill.last_updated_by,
+                "creation_timestamp": skill.creation_timestamp,
+                "last_updated_timestamp": skill.last_updated_timestamp,
+                "versions": versions_info,
+            }
+            adjust_timestamps(skill_info, _TIMESTAMP_KEYS)
 
-        io_utils.write_export_file(
-            output_dir,
-            SKILL_FILE,
-            __file__,
-            {"skill": skill_info},
-            {"export_alias": alias} if alias else None,
-        )
+            io_utils.write_export_file(
+                staging,
+                SKILL_FILE,
+                __file__,
+                {"skill": skill_info},
+                {"export_alias": alias} if alias else None,
+            )
+            _replace_export(staging, output_dir, earlier_export)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
         _logger.info(f"Successfully exported skill '{identity}'")
         return skill
@@ -199,6 +207,31 @@ def _export_version(
 _TRACKING_URI_LOCK = threading.Lock()
 
 
+def _cli_identity(skill_name: str, organization: str | None) -> tuple[str, str]:
+    """Accept '@organization/name' in --skill-name, as the bulk commands do."""
+    if skill_name.startswith("@"):
+        parsed_org, name = parse_skill_identity(skill_name)
+        if organization and organization != parsed_org:
+            raise click.BadParameter(
+                f"'{skill_name}' names organization '{parsed_org}', not '{organization}'",
+                param_hint="--skill-name",
+            )
+        return name, parsed_org
+    return skill_name, organization or ""
+
+
+def _replace_export(staging: str, output_dir: str, earlier_export: bool) -> None:
+    """Move a complete export from staging into output_dir, replacing an earlier export."""
+    if earlier_export:
+        shutil.rmtree(os.path.join(output_dir, "versions"), ignore_errors=True)
+        os.remove(os.path.join(output_dir, SKILL_FILE))
+    if os.path.isdir(os.path.join(staging, "versions")):
+        os.replace(
+            os.path.join(staging, "versions"), os.path.join(output_dir, "versions")
+        )
+    os.replace(os.path.join(staging, SKILL_FILE), os.path.join(output_dir, SKILL_FILE))
+
+
 def _download_content(
     mlflow_client: mlflow.MlflowClient, version, content_dir: str
 ) -> None:
@@ -207,8 +240,14 @@ def _download_content(
     pull, which only fetches from a remote MLflow artifact location, keeps the subpath inside
     it, rejects links and special files, caps the size and verifies the recorded digest.
     """
-    from mlflow.genai.skill_content.pull import pull_skill_version
-    from mlflow.tracking._tracking_service.utils import _use_tracking_uri
+    try:
+        from mlflow.genai.skill_content.pull import pull_skill_version
+        from mlflow.tracking._tracking_service.utils import _use_tracking_uri
+    except ImportError as e:
+        raise Exception(
+            f"MLflow {mlflow.__version__} does not provide the skill content API this tool "
+            f"uses (tested with MLflow 3.18): {e}"
+        ) from e
 
     # MLflow accepts '..' inside the location itself; refuse it here so no segment climbs out.
     location = version.source.artifact_path
@@ -247,6 +286,7 @@ def main(skill_name, organization, alias, output_dir):
     for k, v in locals().items():
         _logger.info(f"  {k}: {v}")
 
+    skill_name, organization = _cli_identity(skill_name, organization)
     result = export_skill(
         skill_name=skill_name,
         organization=organization,

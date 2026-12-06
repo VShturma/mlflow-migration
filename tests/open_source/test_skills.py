@@ -779,7 +779,8 @@ def test_export_leaves_a_directory_without_an_earlier_export_alone(tmp_path):
             export_skill_module, "search_all_skill_versions", return_value=[]
         ),
     ):
-        assert export_skill("s", str(tmp_path), mlflow_client=client) is not None
+        # Refused: the directory is not an earlier skill export, and nothing is touched
+        assert export_skill("s", str(tmp_path), mlflow_client=client) is None
     assert (tmp_path / "versions" / "keep").is_dir()
 
 
@@ -831,3 +832,77 @@ def test_import_refuses_content_changed_since_the_export(tmp_path):
         )
     client.delete_skill.assert_not_called()
     client.create_skill_version.assert_not_called()
+
+
+def test_failed_reexport_keeps_the_earlier_export(tmp_path):
+    from mlflow.entities.skill_source import MlflowSource
+
+    (tmp_path / "versions" / "1" / "content").mkdir(parents=True)
+    (tmp_path / "versions" / "1" / "content" / "SKILL.md").write_text("earlier")
+    (tmp_path / "skill.json").write_text('{"earlier": true}')
+    client = mock.Mock()
+    client.get_skill.return_value = SimpleNamespace(
+        name="s",
+        organization="",
+        aliases={},
+        description=None,
+        icons=None,
+        workspace=None,
+        status="active",
+        tags={},
+        latest_version=1,
+        source_type="mlflow",
+        created_by=None,
+        last_updated_by=None,
+        creation_timestamp=0,
+        last_updated_timestamp=0,
+    )
+    version = _mock_version(1, MlflowSource(artifact_path="mlflow-artifacts:/x"))
+    with (
+        mock.patch.object(export_skill_module, "has_skill_support", return_value=True),
+        mock.patch.object(
+            export_skill_module, "search_all_skill_versions", return_value=[version]
+        ),
+        mock.patch.object(
+            export_skill_module, "_download_content", side_effect=Exception("timeout")
+        ),
+    ):
+        assert export_skill("s", str(tmp_path), mlflow_client=client) is None
+    assert (tmp_path / "skill.json").read_text() == '{"earlier": true}'
+    assert (
+        tmp_path / "versions" / "1" / "content" / "SKILL.md"
+    ).read_text() == "earlier"
+    # No staging directory is left behind
+    assert sorted(os.listdir(tmp_path)) == ["skill.json", "versions"]
+
+
+def test_skill_cli_accepts_an_organization_identity():
+    from mlflow_migration.skill.export_skill import _cli_identity
+    import click
+
+    assert _cli_identity("@acme/review", None) == ("review", "acme")
+    assert _cli_identity("@acme/review", "acme") == ("review", "acme")
+    assert _cli_identity("review", "acme") == ("review", "acme")
+    assert _cli_identity("review", None) == ("review", "")
+    with pytest.raises(click.BadParameter):
+        _cli_identity("@acme/review", "other")
+
+
+@pytest.mark.parametrize(
+    "status,exit_code",
+    [
+        ({"skills_complete": True, "failed_skills": []}, 0),
+        # An unreadable registry is a warning, like prompts
+        ({"skills_complete": False, "failed_skills": []}, 0),
+        ({"skills_complete": False, "failed_skills": ["a"]}, 1),
+    ],
+)
+def test_export_all_exit_code(tmp_path, status, exit_code):
+    from click.testing import CliRunner
+    import mlflow_migration.bulk.export_all as export_all_module
+
+    with mock.patch.object(export_all_module, "export_all", return_value=status):
+        result = CliRunner().invoke(
+            export_all_module.main, ["--output-dir", str(tmp_path)]
+        )
+    assert result.exit_code == exit_code

@@ -110,9 +110,14 @@ def export_all(
         )
         # Log if unsupported but don't fail
         if res_skills and "unsupported" in res_skills:
-            _logger.warning(
-                f"Skills not supported in MLflow {res_skills.get('mlflow_version')}"
-            )
+            if res_skills.get("server"):
+                _logger.warning(
+                    "Skills skipped: the tracking server has no skill registry (MLflow 3.18.0+)"
+                )
+            else:
+                _logger.warning(
+                    f"Skills not supported in MLflow {res_skills.get('mlflow_version')}"
+                )
         elif res_skills and "error" in res_skills:
             _logger.warning(f"Failed to export skills: {res_skills['error']}")
         elif res_skills and res_skills.get("failed_exports"):
@@ -139,8 +144,9 @@ def export_all(
             "experiments": res_exps,
             "prompts": res_prompts,
             "skills": res_skills,
-            # False when some skills were not exported (not when the registry is unsupported)
+            # False when skills could not be exported (not when the registry is unsupported)
             "skills_complete": _skills_complete(res_skills),
+            "failed_skills": (res_skills or {}).get("failed_skills", []),
         },
     }
     io_utils.write_export_file(output_dir, "manifest.json", __file__, {}, info_attr)
@@ -189,9 +195,11 @@ def main(
         notebook_formats=notebook_formats,
         use_threads=use_threads,
     )
-    if status and not status.get("skills_complete", True):
+    # Like prompts, an unreachable or refused skill registry is only a warning; skills that
+    # were found but failed to export fail the run
+    if status and status.get("failed_skills"):
         _logger.error(
-            "Export incomplete: some skills were not exported (see manifest.json)"
+            f"Export incomplete: skills failed to export: {status['failed_skills']} (see manifest.json)"
         )
         sys.exit(1)
 

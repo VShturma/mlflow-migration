@@ -422,6 +422,10 @@ def main(input_dir, skill_name, organization, delete_skill):
     for k, v in locals().items():
         _logger.info(f"  {k}: {v}")
 
+    if skill_name:
+        from mlflow_migration.skill.export_skill import _cli_identity
+
+        skill_name, organization = _cli_identity(skill_name, organization)
     result = import_skill(
         input_dir=input_dir,
         skill_name=skill_name,

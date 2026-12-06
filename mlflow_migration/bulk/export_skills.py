@@ -13,6 +13,7 @@ from mlflow_migration.common import utils, io_utils
 from mlflow_migration.common.click_options import opt_output_dir
 from mlflow_migration.common.version_utils import has_skill_support, log_version_info
 from mlflow_migration.common.skill_utils import (
+    SKILL_FILE,
     format_skill_identity,
     parse_skill_identity,
     search_all_skills,
@@ -118,7 +119,7 @@ def export_skills(
         stale = sorted(
             d
             for d in os.listdir(output_dir)
-            if os.path.isfile(os.path.join(output_dir, d, "skill.json"))
+            if os.path.isfile(os.path.join(output_dir, d, SKILL_FILE))
             and d not in exported_dirs
         )
         if stale:
