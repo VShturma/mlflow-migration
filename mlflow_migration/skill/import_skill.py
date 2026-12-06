@@ -7,6 +7,7 @@ registered by reference with their recorded digest.
 """
 
 import os
+import sys
 import tempfile
 import click
 import mlflow
@@ -41,6 +42,12 @@ def import_skill(
     version numbers. Aliases (e.g. 'champion') are set on the imported versions.
     A version that already exists in the destination skill (same source and content digest)
     is not registered again: it is reused, so repeating an import does not duplicate versions.
+    Each destination version is reused for at most one source version, and a reused version
+    keeps its status and its existing tags (only tags it lacks are added).
+
+    The import fails (returns None) if any part of it fails: a version, a status, a tag or an
+    alias. What was imported before the failure stays in the destination; repeating the import
+    reuses it.
 
     :param input_dir: Input directory containing the exported skill.
     :param skill_name: Optional new name for the imported skill. If None, uses original name.
@@ -48,7 +55,8 @@ def import_skill(
         original organization.
     :param delete_skill: Delete existing skill before importing.
     :param mlflow_client: MLflow client.
-    :return: Imported skill name and list of imported version numbers or None if import failed.
+    :return: Imported skill name and list of imported version numbers, or None if any part of
+        the import failed.
     """
 
     if not has_skill_support():
@@ -78,13 +86,16 @@ def import_skill(
 
         _create_or_update_skill(mlflow_client, name, organization, skill_info)
 
+        # Everything that went wrong without stopping the import; any entry fails it
+        problems: list[str] = []
+
         for key, value in (skill_info.get("tags") or {}).items():
             try:
                 mlflow_client.set_skill_tag(
                     name=name, key=key, value=value, organization=organization
                 )
             except Exception as e:
-                _logger.warning(f"Failed to set tag '{key}' on skill '{identity}': {e}")
+                problems.append(f"tag '{key}' on the skill: {e}")
 
         # Maps source version number to destination version number
         version_map: dict[int, int] = {}
@@ -92,26 +103,40 @@ def import_skill(
             skill_info.get("versions") or [], key=lambda v: int(v["version"])
         )
         dst_versions = search_all_skill_versions(mlflow_client, name, organization)
+        # Destination versions already matched to a source version in this import
+        claimed: set[int] = set()
         for version_info in versions:
             dst_version = _import_version(
-                mlflow_client, name, organization, version_info, input_dir, dst_versions
+                mlflow_client,
+                name,
+                organization,
+                version_info,
+                input_dir,
+                dst_versions,
+                claimed,
+                problems,
             )
             if dst_version is not None:
                 version_map[int(version_info["version"])] = dst_version
 
         _import_aliases(
-            mlflow_client, name, organization, skill_info.get("aliases"), version_map
+            mlflow_client,
+            name,
+            organization,
+            skill_info.get("aliases"),
+            version_map,
+            problems,
         )
 
-        failed = len(versions) - len(version_map)
-        if failed:
-            _logger.warning(
-                f"Imported skill '{identity}' with {failed} of {len(versions)} version(s) failed"
+        if problems:
+            _logger.error(
+                f"Skill import failed: '{identity}' imported {len(version_map)} of "
+                f"{len(versions)} version(s) with {len(problems)} problem(s): {problems}"
             )
-        else:
-            _logger.info(
-                f"Successfully imported skill '{identity}' with {len(version_map)} version(s)"
-            )
+            return None
+        _logger.info(
+            f"Successfully imported skill '{identity}' with {len(version_map)} version(s)"
+        )
         return name, list(version_map.values())
 
     except Exception as e:
@@ -163,10 +188,13 @@ def _import_version(
     version_info: dict,
     input_dir: str,
     dst_versions: list,
+    claimed: set[int],
+    problems: list[str],
 ) -> int | None:
     """
     Import one skill version. Returns the destination version number or None if it failed.
-    If the destination skill already has the same version (one of dst_versions), it is reused.
+    If the destination skill already has the same version (one of dst_versions) that no other
+    source version of this import has claimed, it is reused. Failures go into problems.
     """
     identity = format_skill_identity(name, organization)
     src_version = version_info.get("version")
@@ -182,7 +210,10 @@ def _import_version(
             content_path = version_info.get("content_path")
             if not content_path:
                 raise Exception("its content was not exported")
-            content_dir = os.path.join(input_dir, content_path)
+            # Exports store a POSIX path; older ones may hold an OS-specific one
+            content_dir = os.path.join(
+                input_dir, *content_path.replace("\\", "/").split("/")
+            )
             if not os.path.isdir(content_dir):
                 raise Exception(f"content directory not found: {content_dir}")
             digest = compute_tree_digest(content_dir)
@@ -190,7 +221,9 @@ def _import_version(
                 (
                     v
                     for v in dst_versions
-                    if str(v.source_type) == "mlflow" and v.digest == digest
+                    if str(v.source_type) == "mlflow"
+                    and v.digest == digest
+                    and int(v.version) not in claimed
                 ),
                 None,
             )
@@ -207,6 +240,7 @@ def _import_version(
                     if str(v.source_type) != "mlflow"
                     and v.source == source
                     and v.digest == digest
+                    and int(v.version) not in claimed
                 ),
                 None,
             )
@@ -221,9 +255,11 @@ def _import_version(
         _logger.error(
             f"Failed to import version {src_version} of skill '{identity}': {e}"
         )
+        problems.append(f"version {src_version}: {e}")
         return None
 
     dst_version = int(version.version)
+    claimed.add(dst_version)
     if existing:
         _logger.info(
             f"Skill '{identity}' version {src_version} already exists as version {dst_version}: reusing it"
@@ -244,11 +280,17 @@ def _import_version(
                 status=status,
             )
         except Exception as e:
-            _logger.warning(
-                f"Failed to set status '{status}' on skill '{identity}' version {dst_version}: {e}"
-            )
+            problems.append(f"status '{status}' on version {dst_version}: {e}")
 
+    # A reused version keeps the tags it has: only missing ones are added
+    existing_tags = dict(existing.tags or {}) if existing else {}
     for key, value in (version_info.get("tags") or {}).items():
+        if key in existing_tags:
+            if existing_tags[key] != value:
+                _logger.info(
+                    f"Keeping tag '{key}' of reused skill '{identity}' version {dst_version}"
+                )
+            continue
         try:
             mlflow_client.set_skill_version_tag(
                 name=name,
@@ -258,9 +300,7 @@ def _import_version(
                 organization=organization,
             )
         except Exception as e:
-            _logger.warning(
-                f"Failed to set tag '{key}' on skill '{identity}' version {dst_version}: {e}"
-            )
+            problems.append(f"tag '{key}' on version {dst_version}: {e}")
 
     return dst_version
 
@@ -295,13 +335,13 @@ def _import_aliases(
     organization: str,
     aliases: dict[str, int] | None,
     version_map: dict[int, int],
+    problems: list[str],
 ) -> None:
-    identity = format_skill_identity(name, organization)
     for alias, src_version in (aliases or {}).items():
         dst_version = version_map.get(int(src_version))
         if dst_version is None:
-            _logger.warning(
-                f"Skipping alias '{alias}' of skill '{identity}': version {src_version} was not imported"
+            problems.append(
+                f"alias '{alias}' not set: version {src_version} was not imported"
             )
             continue
         try:
@@ -309,7 +349,7 @@ def _import_aliases(
                 name=name, alias=alias, version=dst_version, organization=organization
             )
         except Exception as e:
-            _logger.warning(f"Failed to set alias '{alias}' on skill '{identity}': {e}")
+            problems.append(f"alias '{alias}': {e}")
 
 
 @click.command()
@@ -337,12 +377,14 @@ def main(input_dir, skill_name, organization, delete_skill):
     for k, v in locals().items():
         _logger.info(f"  {k}: {v}")
 
-    import_skill(
+    result = import_skill(
         input_dir=input_dir,
         skill_name=skill_name,
         organization=organization,
         delete_skill=delete_skill,
     )
+    if result is None:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

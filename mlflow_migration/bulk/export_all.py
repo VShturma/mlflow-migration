@@ -114,6 +114,10 @@ def export_all(
             )
         elif res_skills and "error" in res_skills:
             _logger.warning(f"Failed to export skills: {res_skills['error']}")
+        elif res_skills and res_skills.get("failed_exports"):
+            _logger.warning(
+                f"{res_skills['failed_exports']} skill(s) failed to export: {res_skills['failed_skills']}"
+            )
     except Exception as e:
         _logger.warning(f"Failed to export skills: {e}")
         res_skills = {"error": str(e)}

@@ -337,3 +337,228 @@ def test_export_specific_skills(mlflow_context, tmp_path):
         "test-skill-a",
         "test-skill-c",
     ]
+
+
+# ----------------------------------------------------------------------------------------
+# Failure handling, without a tracking server: the client is a mock.
+# ----------------------------------------------------------------------------------------
+
+from types import SimpleNamespace
+from unittest import mock
+
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import PERMISSION_DENIED, RESOURCE_DOES_NOT_EXIST
+from mlflow_migration.common.skill_utils import skill_exists
+from mlflow_migration.skill import export_skill as export_skill_module
+from mlflow_migration.skill.import_skill import _import_version
+import mlflow_migration.bulk.export_skills as export_skills_module
+
+
+def _mock_version(version, source, source_type="mlflow", digest="d" * 64, tags=None):
+    return SimpleNamespace(
+        name="s",
+        organization="",
+        version=version,
+        source=source,
+        source_type=source_type,
+        digest=digest,
+        status="active",
+        tags=tags or {},
+        aliases=[],
+        created_by=None,
+        last_updated_by=None,
+        creation_timestamp=0,
+        last_updated_timestamp=0,
+    )
+
+
+def test_skill_exists_only_absent_on_not_found():
+    client = mock.Mock()
+    client.get_skill.side_effect = MlflowException(
+        "missing", error_code=RESOURCE_DOES_NOT_EXIST
+    )
+    assert skill_exists(client, "s") is False
+    client.get_skill.side_effect = MlflowException(
+        "denied", error_code=PERMISSION_DENIED
+    )
+    with pytest.raises(MlflowException):
+        skill_exists(client, "s")
+
+
+def test_delete_skill_failure_is_raised():
+    client = mock.Mock()
+    client.delete_skill.side_effect = MlflowException("denied")
+    with pytest.raises(Exception, match="Failed to delete skill"):
+        delete_skill(client, "s")
+
+
+@pytest.mark.parametrize(
+    "artifact_path,subpath",
+    [
+        ("/etc", None),
+        ("~/.ssh", None),
+        ("file:///etc", None),
+        ("mlflow-artifacts:/skills/1/abc", "../.."),
+        ("mlflow-artifacts:/skills/../../x", None),
+        ("mlflow-artifacts:/skills/%2e%2e/x", None),
+    ],
+)
+def test_export_refuses_content_outside_mlflow_artifacts(
+    tmp_path, artifact_path, subpath
+):
+    from mlflow.entities.skill_source import MlflowSource
+
+    source = MlflowSource.__new__(MlflowSource)
+    object.__setattr__(source, "artifact_path", artifact_path)
+    object.__setattr__(source, "subpath", subpath)
+    client = mock.Mock(tracking_uri="http://localhost:1")
+    with mock.patch("mlflow.artifacts.download_artifacts") as download:
+        with pytest.raises(Exception):
+            export_skill_module._download_content(
+                client, _mock_version(1, source), str(tmp_path / "content")
+            )
+        download.assert_not_called()
+
+
+def test_export_fails_when_version_content_fails(tmp_path):
+    from mlflow.entities.skill_source import MlflowSource
+
+    client = mock.Mock()
+    client.get_skill.return_value = SimpleNamespace(
+        name="s",
+        organization="",
+        aliases={},
+        description=None,
+        icons=None,
+        workspace=None,
+        status="active",
+        tags={},
+        latest_version=1,
+        source_type="mlflow",
+        created_by=None,
+        last_updated_by=None,
+        creation_timestamp=0,
+        last_updated_timestamp=0,
+    )
+    version = _mock_version(1, MlflowSource(artifact_path="mlflow-artifacts:/x"))
+    with (
+        mock.patch.object(export_skill_module, "has_skill_support", return_value=True),
+        mock.patch.object(
+            export_skill_module, "search_all_skill_versions", return_value=[version]
+        ),
+        mock.patch.object(
+            export_skill_module,
+            "_download_content",
+            side_effect=Exception("not served"),
+        ),
+    ):
+        assert export_skill("s", str(tmp_path), mlflow_client=client) is None
+    assert not os.path.exists(tmp_path / "skill.json")
+
+
+def test_reused_version_is_claimed_once_and_keeps_its_tags(tmp_path):
+    from mlflow.entities.skill_source import GitSource
+
+    source = GitSource(url=_GIT_URL, ref="main")
+    existing = _mock_version(
+        7, source, source_type="git", digest=_GIT_DIGEST, tags={"owner": "dst"}
+    )
+    created = _mock_version(8, source, source_type="git", digest=_GIT_DIGEST)
+    client = mock.Mock()
+    client.create_skill_version.return_value = created
+    info = {
+        "source_type": "git",
+        "source": source.to_dict(),
+        "digest": _GIT_DIGEST,
+        "status": "active",
+        "tags": {"owner": "src", "team": "ml"},
+    }
+    dst_versions, claimed, problems = [existing], set(), []
+    first = _import_version(
+        client,
+        "s",
+        "",
+        {**info, "version": 1},
+        str(tmp_path),
+        dst_versions,
+        claimed,
+        problems,
+    )
+    second = _import_version(
+        client,
+        "s",
+        "",
+        {**info, "version": 2},
+        str(tmp_path),
+        dst_versions,
+        claimed,
+        problems,
+    )
+    assert (first, second) == (7, 8)
+    assert problems == []
+    # The reused version keeps owner=dst and only gains the missing tag
+    reused_tags = [
+        c.kwargs["key"]
+        for c in client.set_skill_version_tag.call_args_list
+        if c.kwargs["version"] == 7
+    ]
+    assert reused_tags == ["team"]
+
+
+def test_import_with_a_failed_alias_fails(tmp_path):
+    from mlflow.entities.skill_source import GitSource
+    from mlflow_migration.common.io_utils import write_export_file
+    import mlflow_migration.skill.import_skill as import_skill_module
+
+    source = GitSource(url=_GIT_URL, ref="main")
+    write_export_file(
+        str(tmp_path),
+        "skill.json",
+        __file__,
+        {
+            "skill": {
+                "name": "s",
+                "organization": "",
+                "aliases": {"champion": 1},
+                "versions": [
+                    {
+                        "version": 1,
+                        "source_type": "git",
+                        "source": source.to_dict(),
+                        "digest": _GIT_DIGEST,
+                        "status": "active",
+                        "tags": {},
+                    }
+                ],
+            }
+        },
+    )
+    client = mock.Mock()
+    client.get_skill.return_value = SimpleNamespace()
+    client.create_skill_version.return_value = _mock_version(
+        1, source, source_type="git", digest=_GIT_DIGEST
+    )
+    client.set_skill_alias.side_effect = MlflowException("denied")
+    with (
+        mock.patch.object(import_skill_module, "has_skill_support", return_value=True),
+        mock.patch.object(
+            import_skill_module, "search_all_skill_versions", return_value=[]
+        ),
+    ):
+        assert import_skill(str(tmp_path), mlflow_client=client) is None
+
+
+def test_export_skills_deduplicates_names(tmp_path):
+    with (
+        mock.patch.object(export_skills_module, "has_skill_support", return_value=True),
+        mock.patch.object(
+            export_skills_module, "export_skill", return_value=object()
+        ) as single,
+    ):
+        summary = export_skills(
+            str(tmp_path),
+            skill_names=["code-review", "code-review", "@acme/x", "@acme/x"],
+            mlflow_client=mock.Mock(),
+        )
+    assert single.call_count == 2
+    assert summary["total_skills"] == 2

@@ -6,6 +6,7 @@ identified by its name and an optional organization, written as 'name' or '@orga
 """
 
 import mlflow
+from mlflow.exceptions import MlflowException
 from mlflow_migration.common import utils
 
 # File name of the export file of a skill
@@ -90,22 +91,32 @@ def search_all_skill_versions(
 def skill_exists(
     client: mlflow.MlflowClient, name: str, organization: str = ""
 ) -> bool:
+    """
+    Whether the skill exists. Only a "does not exist" answer means it is absent: any other
+    error (permissions, network) is raised rather than read as absent.
+    """
     try:
         client.get_skill(name=name, organization=organization)
         return True
-    except Exception:
-        return False
+    except MlflowException as e:
+        if e.error_code == "RESOURCE_DOES_NOT_EXIST":
+            return False
+        raise
 
 
 def delete_skill(
     client: mlflow.MlflowClient, name: str, organization: str = ""
 ) -> None:
-    """Delete a skill and all its versions. Does nothing if the skill does not exist."""
+    """
+    Delete a skill and all its versions. Does nothing if the skill does not exist.
+    A failed delete is raised: importing into a skill that was meant to be replaced would mix
+    its old and new versions.
+    """
     identity = format_skill_identity(name, organization)
     if not skill_exists(client, name, organization):
         return
+    _logger.info(f"Deleting skill '{identity}' and its versions")
     try:
-        _logger.info(f"Deleting skill '{identity}' and its versions")
         client.delete_skill(name=name, organization=organization)
     except Exception as e:
-        _logger.warning(f"Failed to delete skill '{identity}': {e}")
+        raise Exception(f"Failed to delete skill '{identity}': {e}") from e

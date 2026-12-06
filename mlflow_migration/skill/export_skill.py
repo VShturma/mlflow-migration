@@ -9,8 +9,11 @@ External sources are exported by reference since the registry only stores a poin
 """
 
 import os
+import sys
+import posixpath
 import shutil
 import tempfile
+from urllib.parse import unquote, urlsplit
 import click
 import mlflow
 from mlflow.exceptions import RestException
@@ -165,16 +168,21 @@ def _export_version(
     adjust_timestamps(version_info, _TIMESTAMP_KEYS)
 
     if isinstance(version.source, MlflowSource):
-        content_path = os.path.join("versions", str(version.version), "content")
+        # A POSIX path in skill.json, so an export made on one OS imports on another
+        content_path = posixpath.join("versions", str(version.version), "content")
         try:
             _download_content(
-                mlflow_client, version, os.path.join(output_dir, content_path)
+                mlflow_client,
+                version,
+                os.path.join(output_dir, *content_path.split("/")),
             )
-            version_info["content_path"] = content_path
         except Exception as e:
-            _logger.error(
+            # Fails the whole skill export: an export without a version's content would be
+            # reported as complete, and the content can be gone once the source is retired.
+            raise Exception(
                 f"Failed to download content of skill '{identity}' version {version.version}: {e}"
-            )
+            ) from e
+        version_info["content_path"] = content_path
     return version_info
 
 
@@ -186,12 +194,27 @@ def _download_content(
     Uses the tracking URI of the client so the export does not depend on the global tracking URI.
     """
     from mlflow.artifacts import download_artifacts
+    from mlflow.entities.skill_source import SkillSourceType
     from mlflow.genai.skill_content.digest import compute_tree_digest
+    from mlflow.genai.skill_content.sources import resolve_source_type
 
+    # The same check MLflow's own pull applies: registry metadata may only name a remote MLflow
+    # artifact location, never a path on this machine, and the subpath may not escape it.
     source = version.source
-    artifact_uri = source.artifact_path.rstrip("/")
-    if source.subpath:
-        artifact_uri = f"{artifact_uri}/{source.subpath.strip('/')}"
+    resolved = resolve_source_type(source.artifact_path, subpath=source.subpath)
+    if resolved.is_local or resolved.source_type != SkillSourceType.MLFLOW:
+        raise Exception(
+            f"Skill content location '{source.artifact_path}' is not an MLflow artifact location"
+        )
+    # MLflow accepts '..' inside the location itself; refuse it here so no segment climbs out.
+    segments = unquote(urlsplit(resolved.source).path).replace("\\", "/").split("/")
+    if ".." in segments:
+        raise Exception(
+            f"Skill content location '{source.artifact_path}' contains a '..' segment"
+        )
+    artifact_uri = resolved.source.rstrip("/")
+    if resolved.subpath:
+        artifact_uri = f"{artifact_uri}/{resolved.subpath}"
 
     if os.path.exists(content_dir):
         shutil.rmtree(content_dir)
@@ -237,12 +260,14 @@ def main(skill_name, organization, alias, output_dir):
     for k, v in locals().items():
         _logger.info(f"  {k}: {v}")
 
-    export_skill(
+    result = export_skill(
         skill_name=skill_name,
         organization=organization,
         alias=alias,
         output_dir=output_dir,
     )
+    if result is None:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

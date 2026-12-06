@@ -68,6 +68,9 @@ def import_skills(
             "total_skills": len(skill_dirs),
             "successful_imports": len(successful),
             "failed_imports": len(results) - len(successful),
+            "failed_skills": [
+                d["name"] for d, r in zip(skill_dirs, results) if r is None
+            ],
             "imported_versions": sum(len(versions) for _, versions in successful),
         }
 
@@ -127,6 +130,11 @@ def main(input_dir, delete_skill, use_threads):
         sys.exit(1)
     elif "error" in result:
         _logger.error(f"Skill import failed: {result['error']}")
+        sys.exit(1)
+    elif result.get("failed_imports"):
+        _logger.error(
+            f"{result['failed_imports']} skill(s) failed to import: {result['failed_skills']}"
+        )
         sys.exit(1)
 
 

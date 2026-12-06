@@ -485,6 +485,8 @@ Export/import skills from the MLflow Skill Registry (MLflow 3.18.0+).
 * With `--alias` (e.g. `--alias champion`) only the version the alias points to is exported for each skill, and skills without the alias are skipped. Importing sets the alias on the imported version. See [promoting a version](single.md#promoting-a-version-to-another-environment).
 * Without `--alias`, all versions of each skill are exported together with the skill's description, icons, tags and aliases. See [Skill Tools](single.md#skill-tools) for the export format and how version content is handled.
 * A skill scoped to an organization is written as `@organization/name` and is exported to the directory `organization__name`.
+* `export-skills` and `import-skills` exit 1 if any skill failed; the summary file (`skills_summary.json`, `import_summary.json`) lists the failed skills. A skill listed twice is exported once.
+* `export-all` does not fail when skills fail: it logs a warning and records the skill summary in its manifest. `import-all` imports models only, so import skills separately with `import-skills`.
 
 ### Export skills
 

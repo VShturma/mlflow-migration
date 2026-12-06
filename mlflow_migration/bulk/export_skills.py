@@ -54,7 +54,13 @@ def export_skills(
 
     try:
         if skill_names:
-            identities = [parse_skill_identity(name) for name in skill_names if name]
+            # De-duplicated, keeping the order: a skill listed twice would be exported twice
+            # into the same directory (concurrently with --use-threads).
+            identities = list(
+                dict.fromkeys(
+                    parse_skill_identity(name) for name in skill_names if name
+                )
+            )
         else:
             identities = [
                 (skill.organization or "", skill.name)
@@ -185,6 +191,11 @@ def main(output_dir, skills, alias, use_threads):
         sys.exit(1)
     elif "error" in result:
         _logger.error(f"Skill export failed: {result['error']}")
+        sys.exit(1)
+    elif result.get("failed_exports"):
+        _logger.error(
+            f"{result['failed_exports']} skill(s) failed to export: {result['failed_skills']}"
+        )
         sys.exit(1)
 
 
