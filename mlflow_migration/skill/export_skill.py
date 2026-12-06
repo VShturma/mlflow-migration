@@ -26,8 +26,8 @@ from mlflow_migration.common.version_utils import has_skill_support, log_version
 from mlflow_migration.common.skill_utils import (
     SKILL_FILE,
     format_skill_identity,
-    parse_skill_identity,
     search_all_skill_versions,
+    split_skill_identity,
     skill_not_supported_message,
 )
 from mlflow_migration.client.client_utils import create_mlflow_client
@@ -207,29 +207,39 @@ def _export_version(
 _TRACKING_URI_LOCK = threading.Lock()
 
 
-def _cli_identity(skill_name: str, organization: str | None) -> tuple[str, str]:
-    """Accept '@organization/name' in --skill-name, as the bulk commands do."""
-    if skill_name.startswith("@"):
-        parsed_org, name = parse_skill_identity(skill_name)
-        if organization and organization != parsed_org:
-            raise click.BadParameter(
-                f"'{skill_name}' names organization '{parsed_org}', not '{organization}'",
-                param_hint="--skill-name",
-            )
-        return name, parsed_org
-    return skill_name, organization or ""
-
-
 def _replace_export(staging: str, output_dir: str, earlier_export: bool) -> None:
-    """Move a complete export from staging into output_dir, replacing an earlier export."""
-    if earlier_export:
-        shutil.rmtree(os.path.join(output_dir, "versions"), ignore_errors=True)
-        os.remove(os.path.join(output_dir, SKILL_FILE))
-    if os.path.isdir(os.path.join(staging, "versions")):
-        os.replace(
-            os.path.join(staging, "versions"), os.path.join(output_dir, "versions")
-        )
-    os.replace(os.path.join(staging, SKILL_FILE), os.path.join(output_dir, SKILL_FILE))
+    """
+    Move a complete export from staging into output_dir, replacing an earlier export.
+    The earlier export is first moved aside into staging and put back if a move fails.
+    """
+    entries = ["versions", SKILL_FILE]
+    old = os.path.join(staging, ".earlier")
+    os.makedirs(old)
+    moved_aside, moved_in = [], []
+    try:
+        if earlier_export:
+            for entry in entries:
+                if os.path.exists(os.path.join(output_dir, entry)):
+                    os.replace(
+                        os.path.join(output_dir, entry), os.path.join(old, entry)
+                    )
+                    moved_aside.append(entry)
+        for entry in entries:
+            if os.path.exists(os.path.join(staging, entry)):
+                os.replace(
+                    os.path.join(staging, entry), os.path.join(output_dir, entry)
+                )
+                moved_in.append(entry)
+    except BaseException:
+        for entry in moved_in:
+            path = os.path.join(output_dir, entry)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        for entry in moved_aside:
+            os.replace(os.path.join(old, entry), os.path.join(output_dir, entry))
+        raise
 
 
 def _download_content(
@@ -286,7 +296,10 @@ def main(skill_name, organization, alias, output_dir):
     for k, v in locals().items():
         _logger.info(f"  {k}: {v}")
 
-    skill_name, organization = _cli_identity(skill_name, organization)
+    try:
+        skill_name, organization = split_skill_identity(skill_name, organization)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--skill-name")
     result = export_skill(
         skill_name=skill_name,
         organization=organization,

@@ -877,23 +877,63 @@ def test_failed_reexport_keeps_the_earlier_export(tmp_path):
 
 
 def test_skill_cli_accepts_an_organization_identity():
-    from mlflow_migration.skill.export_skill import _cli_identity
-    import click
+    from mlflow_migration.common.skill_utils import split_skill_identity
 
-    assert _cli_identity("@acme/review", None) == ("review", "acme")
-    assert _cli_identity("@acme/review", "acme") == ("review", "acme")
-    assert _cli_identity("review", "acme") == ("review", "acme")
-    assert _cli_identity("review", None) == ("review", "")
-    with pytest.raises(click.BadParameter):
-        _cli_identity("@acme/review", "other")
+    assert split_skill_identity("@acme/review", None) == ("review", "acme")
+    assert split_skill_identity("@acme/review", "acme") == ("review", "acme")
+    assert split_skill_identity("review", "acme") == ("review", "acme")
+    # No organization given: None, so an import rename keeps the exported organization
+    assert split_skill_identity("review", None) == ("review", None)
+    with pytest.raises(ValueError):
+        split_skill_identity("@acme/review", "other")
+
+
+def test_import_rename_keeps_the_exported_organization(tmp_path):
+    from click.testing import CliRunner
+    import mlflow_migration.skill.import_skill as import_skill_module
+
+    with mock.patch.object(
+        import_skill_module, "import_skill", return_value=("x", [])
+    ) as imp:
+        CliRunner().invoke(
+            import_skill_module.main,
+            ["--input-dir", str(tmp_path), "--skill-name", "review-v2"],
+        )
+    assert imp.call_args.kwargs["organization"] is None
+    assert imp.call_args.kwargs["skill_name"] == "review-v2"
+
+
+def test_replace_export_restores_the_earlier_export_when_a_move_fails(tmp_path):
+    out, staging = tmp_path / "out", tmp_path / "out" / ".staging"
+    (out / "versions" / "1").mkdir(parents=True)
+    (out / "skill.json").write_text("earlier")
+    (staging / "versions" / "2").mkdir(parents=True)
+    (staging / "skill.json").write_text("new")
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        if str(src).endswith(os.path.join(".staging", "skill.json")):
+            raise OSError("locked")
+        return real_replace(src, dst)
+
+    with mock.patch.object(
+        export_skill_module.os, "replace", side_effect=failing_replace
+    ):
+        with pytest.raises(OSError):
+            export_skill_module._replace_export(str(staging), str(out), True)
+    assert (out / "skill.json").read_text() == "earlier"
+    assert (out / "versions" / "1").is_dir()
+    assert not (out / "versions" / "2").exists()
 
 
 @pytest.mark.parametrize(
     "status,exit_code",
     [
         ({"skills_complete": True, "failed_skills": []}, 0),
-        # An unreadable registry is a warning, like prompts
-        ({"skills_complete": False, "failed_skills": []}, 0),
+        # A server without a skill registry is only a warning
+        ({"skills_complete": True, "failed_skills": [], "skills_error": None}, 0),
+        # Reading the registry failed: the export is incomplete
+        ({"skills_complete": False, "failed_skills": [], "skills_error": "500"}, 1),
         ({"skills_complete": False, "failed_skills": ["a"]}, 1),
     ],
 )

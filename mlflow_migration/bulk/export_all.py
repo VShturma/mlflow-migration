@@ -147,6 +147,7 @@ def export_all(
             # False when skills could not be exported (not when the registry is unsupported)
             "skills_complete": _skills_complete(res_skills),
             "failed_skills": (res_skills or {}).get("failed_skills", []),
+            "skills_error": (res_skills or {}).get("error"),
         },
     }
     io_utils.write_export_file(output_dir, "manifest.json", __file__, {}, info_attr)
@@ -195,8 +196,13 @@ def main(
         notebook_formats=notebook_formats,
         use_threads=use_threads,
     )
-    # Like prompts, an unreachable or refused skill registry is only a warning; skills that
-    # were found but failed to export fail the run
+    # A server without a skill registry is only a warning; any other skill failure (a skill,
+    # or reading the registry) fails the run so an incomplete export is never reported as done
+    if status and status.get("skills_error"):
+        _logger.error(
+            f"Export incomplete: skills could not be exported: {status['skills_error']}"
+        )
+        sys.exit(1)
     if status and status.get("failed_skills"):
         _logger.error(
             f"Export incomplete: skills failed to export: {status['failed_skills']} (see manifest.json)"

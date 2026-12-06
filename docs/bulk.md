@@ -487,7 +487,7 @@ Export/import skills from the MLflow Skill Registry (MLflow 3.18.0+).
 * A skill scoped to an organization is written as `@organization/name` and is exported to the directory `organization__name`.
 * `export-skills` and `import-skills` exit 1 if any skill failed; the summary file (`skills_summary.json`, `import_summary.json`) lists the failed skills. A skill listed twice is exported once, and an empty list or skill file is an error.
 * `skills_summary.json` lists the skill directories of the export, and `import-skills` imports only those: skills left in the directory by an earlier export are skipped with a warning.
-* `export-all` exits 1 if a skill it found failed to export, after exporting everything else; its manifest records the skill summary, `skills_complete: false` and the failed skills. If the skill registry cannot be read at all (an older server, a refused request), `export-all` only warns, as it does for prompts, and records `skills_complete: false`. `import-all` imports models only, so import skills separately with `import-skills`.
+* `export-all` exits 1 if a skill it found failed to export, after exporting everything else; its manifest records the skill summary, `skills_complete: false` and the failed skills. If the skill registry cannot be read (for example a refused request or a server error), `export-all` also exits 1. Only a server without a skill registry is a warning. `import-all` imports models only, so import skills separately with `import-skills`.
 
 ### Export skills
 

@@ -53,6 +53,23 @@ def skill_dir_name(name: str, organization: str | None = "") -> str:
     return f"{organization}__{name}" if organization else name
 
 
+def split_skill_identity(
+    skill_name: str, organization: str | None
+) -> tuple[str, str | None]:
+    """
+    Accept '@organization/name' in a --skill-name option, as the bulk commands print it.
+    The organization stays None when neither the option nor the name gives one.
+    """
+    if not skill_name.startswith("@"):
+        return skill_name, organization
+    parsed_org, name = parse_skill_identity(skill_name)
+    if organization and organization != parsed_org:
+        raise ValueError(
+            f"'{skill_name}' names organization '{parsed_org}', not '{organization}'"
+        )
+    return name, parsed_org
+
+
 def server_has_skill_registry(client: mlflow.MlflowClient) -> bool:
     """
     Whether the tracking server has a skill registry. has_skill_support() only checks the

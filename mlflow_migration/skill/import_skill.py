@@ -16,6 +16,7 @@ from mlflow_migration.common import utils, io_utils
 from mlflow_migration.common.click_options import opt_input_dir
 from mlflow_migration.common.version_utils import has_skill_support, log_version_info
 from mlflow_migration.common.skill_utils import (
+    split_skill_identity,
     SKILL_FILE,
     delete_skill as delete_skill_util,
     format_skill_identity,
@@ -87,8 +88,9 @@ def import_skill(
         )
         # Validate the whole export before anything changes in the destination, so a broken
         # export never deletes the skill it was meant to replace.
-        for version_info in versions:
-            _validate_version(version_info, input_dir)
+        verified_digests = {
+            int(v["version"]): _validate_version(v, input_dir) for v in versions
+        }
 
         if delete_skill:
             delete_skill_util(mlflow_client, name, organization)
@@ -121,6 +123,7 @@ def import_skill(
                 dst_versions,
                 claimed,
                 problems,
+                verified_digest=verified_digests.get(int(version_info["version"])),
             )
             if dst_version is not None:
                 version_map[int(version_info["version"])] = dst_version
@@ -191,23 +194,27 @@ def _content_dir(version_info: dict, input_dir: str) -> str:
     return content_dir
 
 
-def _validate_version(version_info: dict, input_dir: str) -> None:
-    """Check an exported version can be imported, without touching the destination."""
+def _validate_version(version_info: dict, input_dir: str) -> str | None:
+    """
+    Check an exported version can be imported, without touching the destination.
+    Returns the digest of an MLflow-hosted version's content, None for an external source.
+    """
     try:
         if version_info.get("source_type") == "mlflow":
             from mlflow.genai.skill_content.digest import compute_tree_digest
 
-            content_dir = _content_dir(version_info, input_dir)
+            digest = compute_tree_digest(_content_dir(version_info, input_dir))
             expected = version_info.get("digest")
             # The export verified the content against this digest; a mismatch now means the
             # export directory was changed or damaged since
-            if expected and compute_tree_digest(content_dir) != expected:
+            if expected and digest != expected:
                 raise Exception(
                     "its content does not match the exported digest (changed or damaged "
                     "since the export)"
                 )
-        else:
-            _build_source(version_info)
+            return digest
+        _build_source(version_info)
+        return None
     except Exception as e:
         raise Exception(
             f"version {version_info.get('version')} cannot be imported: {e}"
@@ -237,6 +244,7 @@ def _import_version(
     dst_versions: list,
     claimed: set[int],
     problems: list[str],
+    verified_digest: str | None = None,
 ) -> int | None:
     """
     Import one skill version. Returns the destination version number or None if it failed.
@@ -255,7 +263,7 @@ def _import_version(
             from mlflow.genai.skill_content.digest import compute_tree_digest
 
             content_dir = _content_dir(version_info, input_dir)
-            digest = compute_tree_digest(content_dir)
+            digest = verified_digest or compute_tree_digest(content_dir)
             existing = next(
                 (
                     v
@@ -423,9 +431,11 @@ def main(input_dir, skill_name, organization, delete_skill):
         _logger.info(f"  {k}: {v}")
 
     if skill_name:
-        from mlflow_migration.skill.export_skill import _cli_identity
-
-        skill_name, organization = _cli_identity(skill_name, organization)
+        # A rename without an organization keeps the exported one (organization stays None)
+        try:
+            skill_name, organization = split_skill_identity(skill_name, organization)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--skill-name")
     result = import_skill(
         input_dir=input_dir,
         skill_name=skill_name,

@@ -94,9 +94,7 @@ def _find_skill_directories(input_dir: str) -> list[dict[str, str]]:
     listed = None
     summary_path = os.path.join(input_dir, "skills_summary.json")
     if os.path.exists(summary_path):
-        from mlflow_migration.common.io_utils import read_file_mlflow
-
-        listed = read_file_mlflow(summary_path).get("skill_dirs")
+        listed = io_utils.read_file_mlflow(summary_path).get("skill_dirs")
 
     skill_dirs: list[dict[str, str]] = []
     for item in sorted(os.listdir(input_dir)):
