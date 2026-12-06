@@ -695,3 +695,139 @@ def test_export_all_marks_failed_skills_incomplete():
     assert _skills_complete({"unsupported": True})
     assert not _skills_complete({"failed_exports": 1})
     assert not _skills_complete({"error": "boom"})
+
+
+def test_export_skills_on_a_server_without_a_skill_registry(tmp_path):
+    from mlflow.protos.databricks_pb2 import ENDPOINT_NOT_FOUND
+    from mlflow_migration.bulk.export_all import _skills_complete
+
+    client = mock.Mock()
+    client.search_skills.side_effect = MlflowException(
+        "404", error_code=ENDPOINT_NOT_FOUND
+    )
+    with mock.patch.object(
+        export_skills_module, "has_skill_support", return_value=True
+    ):
+        result = export_skills(str(tmp_path), mlflow_client=client)
+    assert result == {"unsupported": True, "server": True}
+    # export-all does not fail for a server that has no skills to export
+    assert _skills_complete(result)
+
+
+def test_export_skills_empty_list_exports_nothing(tmp_path):
+    client = mock.Mock()
+    with (
+        mock.patch.object(export_skills_module, "has_skill_support", return_value=True),
+        mock.patch.object(export_skills_module, "search_all_skills") as search,
+        mock.patch.object(export_skills_module, "export_skill") as single,
+    ):
+        summary = export_skills(str(tmp_path), skill_names=[], mlflow_client=client)
+    search.assert_not_called()
+    single.assert_not_called()
+    assert summary["total_skills"] == 0
+
+
+def test_export_skills_cli_refuses_an_empty_skill_file(tmp_path):
+    from click.testing import CliRunner
+
+    names = tmp_path / "skills.txt"
+    names.write_text("\n  \n")
+    with mock.patch.object(export_skills_module, "export_skills") as bulk:
+        result = CliRunner().invoke(
+            export_skills_module.main,
+            ["--output-dir", str(tmp_path / "out"), "--skills", str(names)],
+        )
+    assert result.exit_code != 0
+    bulk.assert_not_called()
+
+
+def test_import_skills_ignores_directories_of_an_earlier_export(tmp_path):
+    from mlflow_migration.common.io_utils import write_export_file
+    from mlflow_migration.bulk.import_skills import _find_skill_directories
+
+    for name in ("current", "stale"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "skill.json").write_text("{}")
+    write_export_file(
+        str(tmp_path), "skills_summary.json", __file__, {"skill_dirs": ["current"]}
+    )
+    assert [d["name"] for d in _find_skill_directories(str(tmp_path))] == ["current"]
+
+
+def test_export_leaves_a_directory_without_an_earlier_export_alone(tmp_path):
+    (tmp_path / "versions" / "keep").mkdir(parents=True)
+    client = mock.Mock()
+    client.get_skill.return_value = SimpleNamespace(
+        name="s",
+        organization="",
+        aliases={},
+        description=None,
+        icons=None,
+        workspace=None,
+        status="active",
+        tags={},
+        latest_version=None,
+        source_type=None,
+        created_by=None,
+        last_updated_by=None,
+        creation_timestamp=0,
+        last_updated_timestamp=0,
+    )
+    with (
+        mock.patch.object(export_skill_module, "has_skill_support", return_value=True),
+        mock.patch.object(
+            export_skill_module, "search_all_skill_versions", return_value=[]
+        ),
+    ):
+        assert export_skill("s", str(tmp_path), mlflow_client=client) is not None
+    assert (tmp_path / "versions" / "keep").is_dir()
+
+
+def test_reused_draft_version_reaches_deprecated_through_active(tmp_path):
+    from mlflow.entities.skill_source import GitSource
+
+    source = GitSource(url=_GIT_URL, ref="main")
+    existing = _mock_version(4, source, source_type="git", digest=_GIT_DIGEST)
+    existing.status = "draft"
+    client = mock.Mock()
+    info = {
+        "version": 1,
+        "source_type": "git",
+        "source": source.to_dict(),
+        "digest": _GIT_DIGEST,
+        "status": "deprecated",
+        "tags": {},
+    }
+    problems = []
+    _import_version(client, "s", "", info, str(tmp_path), [existing], set(), problems)
+    assert [c.kwargs["status"] for c in client.update_skill_version.call_args_list] == [
+        "active",
+        "deprecated",
+    ]
+    assert problems == []
+
+
+def test_import_refuses_content_changed_since_the_export(tmp_path):
+    import mlflow_migration.skill.import_skill as import_skill_module
+
+    content = tmp_path / "versions" / "1" / "content"
+    content.mkdir(parents=True)
+    (content / "SKILL.md").write_text("changed after the export")
+    _write_export(
+        tmp_path,
+        [
+            {
+                "version": 1,
+                "source_type": "mlflow",
+                "content_path": "versions/1/content",
+                "digest": "0" * 64,
+            }
+        ],
+    )
+    client = mock.Mock()
+    with mock.patch.object(import_skill_module, "has_skill_support", return_value=True):
+        assert (
+            import_skill(str(tmp_path), delete_skill=True, mlflow_client=client) is None
+        )
+    client.delete_skill.assert_not_called()
+    client.create_skill_version.assert_not_called()

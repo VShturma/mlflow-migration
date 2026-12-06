@@ -16,6 +16,7 @@ from mlflow_migration.common.skill_utils import (
     format_skill_identity,
     parse_skill_identity,
     search_all_skills,
+    server_has_skill_registry,
     skill_dir_name,
     skill_not_supported_message,
 )
@@ -37,7 +38,7 @@ def export_skills(
 
     :param output_dir: Output directory.
     :param skill_names: List of skill identities ('name' or '@organization/name') to export.
-        If None, exports all skills.
+        If None, exports all skills; an empty list exports none.
     :param alias: Export only the version this alias (e.g. 'champion') points to.
         Skills without this alias are skipped. If None, all versions are exported.
     :param use_threads: Use multithreading for export.
@@ -53,7 +54,13 @@ def export_skills(
     log_version_info()
 
     try:
-        if skill_names:
+        if not server_has_skill_registry(mlflow_client):
+            _logger.warning(
+                "The tracking server has no skill registry (MLflow 3.18.0+ server required)"
+            )
+            return {"unsupported": True, "server": True}
+
+        if skill_names is not None:
             # De-duplicated, keeping the order: a skill listed twice would be exported twice
             # into the same directory (concurrently with --use-threads).
             identities = list(
@@ -103,11 +110,29 @@ def export_skills(
             for (organization, name), result in zip(identities, results)
             if result is None
         ]
+        exported_dirs = [
+            skill_dir_name(name, organization)
+            for (organization, name), result in zip(identities, results)
+            if result is not None
+        ]
+        stale = sorted(
+            d
+            for d in os.listdir(output_dir)
+            if os.path.isfile(os.path.join(output_dir, d, "skill.json"))
+            and d not in exported_dirs
+        )
+        if stale:
+            _logger.warning(
+                f"Output directory holds skills from an earlier export, which import-skills "
+                f"will not import: {stale}"
+            )
         summary = {
             "total_skills": len(identities),
             "successful_exports": len(identities) - len(failed),
             "failed_exports": len(failed),
             "failed_skills": failed,
+            # The skill directories of this export: import-skills imports only these
+            "skill_dirs": exported_dirs,
         }
         if alias:
             summary["alias"] = alias
@@ -136,7 +161,11 @@ def _has_alias(
     organization, name = identity
     try:
         skill = mlflow_client.get_skill(name=name, organization=organization)
-    except Exception:
+    except Exception as e:
+        _logger.warning(
+            f"Could not check alias '{alias}' of skill "
+            f"'{format_skill_identity(name, organization)}', exporting it anyway: {e}"
+        )
         return True
     return alias in (skill.aliases or {})
 
@@ -173,7 +202,12 @@ def main(output_dir, skills, alias, use_threads):
     elif skills.lower() == "all":
         skill_names_list = None  # None means export all
     else:
-        skill_names_list = [name.strip() for name in skills.split(",")]
+        skill_names_list = [name.strip() for name in skills.split(",") if name.strip()]
+    if skill_names_list == []:
+        raise click.BadParameter(
+            "no skill names given (use 'all' to export every skill)",
+            param_hint="--skills",
+        )
 
     result = export_skills(
         output_dir=output_dir,
@@ -187,7 +221,12 @@ def main(output_dir, skills, alias, use_threads):
         _logger.error("Skill export failed with unknown error")
         sys.exit(1)
     elif "unsupported" in result:
-        _logger.error(skill_not_supported_message())
+        if result.get("server"):
+            _logger.error(
+                "The tracking server has no skill registry (MLflow 3.18.0+ required)"
+            )
+        else:
+            _logger.error(skill_not_supported_message())
         sys.exit(1)
     elif "error" in result:
         _logger.error(f"Skill export failed: {result['error']}")

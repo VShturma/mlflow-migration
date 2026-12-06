@@ -53,6 +53,21 @@ def skill_dir_name(name: str, organization: str | None = "") -> str:
     return f"{organization}__{name}" if organization else name
 
 
+def server_has_skill_registry(client: mlflow.MlflowClient) -> bool:
+    """
+    Whether the tracking server has a skill registry. has_skill_support() only checks the
+    client library: a 3.18+ client can talk to an older server, which answers "endpoint not
+    found" (or "not implemented"). Any other error is raised.
+    """
+    try:
+        client.search_skills(max_results=1)
+        return True
+    except MlflowException as e:
+        if e.error_code in ("ENDPOINT_NOT_FOUND", "NOT_IMPLEMENTED"):
+            return False
+        raise
+
+
 def search_all_skills(client: mlflow.MlflowClient) -> list:
     """Get all skills of the registry."""
     skills = []

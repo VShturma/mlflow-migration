@@ -599,8 +599,8 @@ Limitations:
 Failures:
 * A skill export fails (and `export-skill` exits 1) if the content of any MLflow-hosted version cannot be downloaded, so an export is never reported as complete without its content.
 * A skill import fails (and `import-skill` exits 1) if any part of it fails: a version, a status, a tag or an alias. What was imported before the failure stays in the destination, and repeating the import reuses it.
-* The whole export is checked before anything changes in the destination: every MLflow-hosted version's content must be inside the export directory, and every external source must be valid. With `--delete-skill true`, an export that fails this check never deletes the existing skill, and a skill that cannot be deleted fails the import instead of importing into it.
-* Exporting into a directory that holds an earlier export replaces its `versions` directory and `skill.json`.
+* The whole export is checked before anything changes in the destination: every MLflow-hosted version's content must be inside the export directory and still match the digest it was exported with, and every external source must be valid. With `--delete-skill true`, an export that fails this check never deletes the existing skill, and a skill that cannot be deleted fails the import instead of importing into it.
+* Exporting into a directory that holds an earlier skill export (a `skill.json`) replaces its `versions` directory and `skill.json`; any other directory is left as it is.
 
 ### Export Skill
 

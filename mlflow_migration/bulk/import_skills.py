@@ -89,8 +89,23 @@ def _find_skill_directories(input_dir: str) -> list[dict[str, str]]:
     if not os.path.exists(input_dir):
         raise Exception(f"Input directory does not exist: {input_dir}")
 
+    # An export-skills summary names the skill directories of that export: directories left by
+    # an earlier export into the same place are not imported.
+    listed = None
+    summary_path = os.path.join(input_dir, "skills_summary.json")
+    if os.path.exists(summary_path):
+        from mlflow_migration.common.io_utils import read_file_mlflow
+
+        listed = read_file_mlflow(summary_path).get("skill_dirs")
+
     skill_dirs: list[dict[str, str]] = []
     for item in sorted(os.listdir(input_dir)):
+        if listed is not None and item not in listed:
+            if os.path.isfile(os.path.join(input_dir, item, SKILL_FILE)):
+                _logger.warning(
+                    f"Skipping skill directory '{item}': not part of the export in skills_summary.json"
+                )
+            continue
         item_path = os.path.join(input_dir, item)
         if os.path.isdir(item_path):
             if os.path.exists(os.path.join(item_path, SKILL_FILE)):

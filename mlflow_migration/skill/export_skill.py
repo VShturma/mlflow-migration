@@ -88,10 +88,11 @@ def export_skill(
 
         os.makedirs(output_dir, exist_ok=True)
         # A re-export into the same directory must not keep an earlier export's versions or
-        # skill.json: skill.json is written last, so a failed export leaves none.
-        shutil.rmtree(os.path.join(output_dir, "versions"), ignore_errors=True)
+        # skill.json (written last, so a failed export leaves none). Only a directory that
+        # holds an earlier skill export is cleared: anything else is left alone.
         stale = os.path.join(output_dir, SKILL_FILE)
-        if os.path.exists(stale):
+        if os.path.isfile(stale):
+            shutil.rmtree(os.path.join(output_dir, "versions"), ignore_errors=True)
             os.remove(stale)
         versions_info = [
             _export_version(mlflow_client, version, output_dir, identity)
@@ -192,8 +193,9 @@ def _export_version(
     return version_info
 
 
-# MLflow's skill fetchers download through the global tracking URI: switching it for a client
-# with another URI is serialized so concurrent exports never see each other's URI.
+# MLflow's skill fetchers download through the process-global tracking URI. Every pull holds
+# this lock while the URI is set to its client's, so concurrent exports never read each
+# other's URI. Downloads are serialized; the export of each skill's metadata is not.
 _TRACKING_URI_LOCK = threading.Lock()
 
 
@@ -218,11 +220,8 @@ def _download_content(
         shutil.rmtree(content_dir)
     os.makedirs(os.path.dirname(content_dir), exist_ok=True)
 
-    if mlflow_client.tracking_uri == mlflow.get_tracking_uri():
+    with _TRACKING_URI_LOCK, _use_tracking_uri(mlflow_client.tracking_uri):
         pull_skill_version(version, content_dir)
-    else:
-        with _TRACKING_URI_LOCK, _use_tracking_uri(mlflow_client.tracking_uri):
-            pull_skill_version(version, content_dir)
 
 
 @click.command()

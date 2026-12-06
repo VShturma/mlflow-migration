@@ -195,7 +195,17 @@ def _validate_version(version_info: dict, input_dir: str) -> None:
     """Check an exported version can be imported, without touching the destination."""
     try:
         if version_info.get("source_type") == "mlflow":
-            _content_dir(version_info, input_dir)
+            from mlflow.genai.skill_content.digest import compute_tree_digest
+
+            content_dir = _content_dir(version_info, input_dir)
+            expected = version_info.get("digest")
+            # The export verified the content against this digest; a mismatch now means the
+            # export directory was changed or damaged since
+            if expected and compute_tree_digest(content_dir) != expected:
+                raise Exception(
+                    "its content does not match the exported digest (changed or damaged "
+                    "since the export)"
+                )
         else:
             _build_source(version_info)
     except Exception as e:
@@ -302,6 +312,18 @@ def _import_version(
     # The export is the source of truth: a reused version gets the exported status too, so an
     # alias never lands on a version left deprecated in the destination
     current_status = str(existing.status) if existing else initial_status
+    # MLflow has no draft <-> deprecated transition: go through active
+    if {current_status, status} == {"draft", "deprecated"}:
+        try:
+            mlflow_client.update_skill_version(
+                name=name,
+                version=dst_version,
+                organization=organization,
+                status="active",
+            )
+            current_status = "active"
+        except Exception as e:
+            problems.append(f"status 'active' on version {dst_version}: {e}")
     if status != current_status:
         try:
             mlflow_client.update_skill_version(
