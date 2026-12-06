@@ -12,7 +12,7 @@ import os
 import sys
 import posixpath
 import shutil
-import tempfile
+import threading
 from urllib.parse import unquote, urlsplit
 import click
 import mlflow
@@ -87,6 +87,12 @@ def export_skill(
             )
 
         os.makedirs(output_dir, exist_ok=True)
+        # A re-export into the same directory must not keep an earlier export's versions or
+        # skill.json: skill.json is written last, so a failed export leaves none.
+        shutil.rmtree(os.path.join(output_dir, "versions"), ignore_errors=True)
+        stale = os.path.join(output_dir, SKILL_FILE)
+        if os.path.exists(stale):
+            os.remove(stale)
         versions_info = [
             _export_version(mlflow_client, version, output_dir, identity)
             for version in versions
@@ -186,55 +192,37 @@ def _export_version(
     return version_info
 
 
+# MLflow's skill fetchers download through the global tracking URI: switching it for a client
+# with another URI is serialized so concurrent exports never see each other's URI.
+_TRACKING_URI_LOCK = threading.Lock()
+
+
 def _download_content(
     mlflow_client: mlflow.MlflowClient, version, content_dir: str
 ) -> None:
     """
-    Download the MLflow-hosted content of a skill version into content_dir.
-    Uses the tracking URI of the client so the export does not depend on the global tracking URI.
+    Download the MLflow-hosted content of a skill version into content_dir with MLflow's own
+    pull, which only fetches from a remote MLflow artifact location, keeps the subpath inside
+    it, rejects links and special files, caps the size and verifies the recorded digest.
     """
-    from mlflow.artifacts import download_artifacts
-    from mlflow.entities.skill_source import SkillSourceType
-    from mlflow.genai.skill_content.digest import compute_tree_digest
-    from mlflow.genai.skill_content.sources import resolve_source_type
+    from mlflow.genai.skill_content.pull import pull_skill_version
+    from mlflow.tracking._tracking_service.utils import _use_tracking_uri
 
-    # The same check MLflow's own pull applies: registry metadata may only name a remote MLflow
-    # artifact location, never a path on this machine, and the subpath may not escape it.
-    source = version.source
-    resolved = resolve_source_type(source.artifact_path, subpath=source.subpath)
-    if resolved.is_local or resolved.source_type != SkillSourceType.MLFLOW:
-        raise Exception(
-            f"Skill content location '{source.artifact_path}' is not an MLflow artifact location"
-        )
     # MLflow accepts '..' inside the location itself; refuse it here so no segment climbs out.
-    segments = unquote(urlsplit(resolved.source).path).replace("\\", "/").split("/")
+    location = version.source.artifact_path
+    segments = unquote(urlsplit(location).path).replace("\\", "/").split("/")
     if ".." in segments:
-        raise Exception(
-            f"Skill content location '{source.artifact_path}' contains a '..' segment"
-        )
-    artifact_uri = resolved.source.rstrip("/")
-    if resolved.subpath:
-        artifact_uri = f"{artifact_uri}/{resolved.subpath}"
+        raise Exception(f"Skill content location '{location}' contains a '..' segment")
 
     if os.path.exists(content_dir):
         shutil.rmtree(content_dir)
     os.makedirs(os.path.dirname(content_dir), exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        downloaded = download_artifacts(
-            artifact_uri=artifact_uri,
-            dst_path=tmp_dir,
-            tracking_uri=mlflow_client.tracking_uri,
-        )
-        if not os.path.isdir(downloaded):
-            raise Exception(f"Skill content '{artifact_uri}' is not a directory")
-        shutil.move(downloaded, content_dir)
-
-    if version.digest and compute_tree_digest(content_dir) != version.digest:
-        _logger.warning(
-            f"Content of skill '{version.name}' version {version.version} does not match "
-            f"its recorded digest {version.digest}"
-        )
+    if mlflow_client.tracking_uri == mlflow.get_tracking_uri():
+        pull_skill_version(version, content_dir)
+    else:
+        with _TRACKING_URI_LOCK, _use_tracking_uri(mlflow_client.tracking_uri):
+            pull_skill_version(version, content_dir)
 
 
 @click.command()

@@ -3,6 +3,7 @@ Export the entire tracking server - all registerered models, experiments, runs a
 """
 
 import os
+import sys
 import time
 import click
 import mlflow
@@ -138,10 +139,19 @@ def export_all(
             "experiments": res_exps,
             "prompts": res_prompts,
             "skills": res_skills,
+            # False when some skills were not exported (not when the registry is unsupported)
+            "skills_complete": _skills_complete(res_skills),
         },
     }
     io_utils.write_export_file(output_dir, "manifest.json", __file__, {}, info_attr)
     _logger.info(f"Duration for entire tracking server export: {duration} seconds")
+    return info_attr["status"]
+
+
+def _skills_complete(res_skills: dict | None) -> bool:
+    if not res_skills or "unsupported" in res_skills:
+        return True
+    return "error" not in res_skills and not res_skills.get("failed_exports")
 
 
 @click.command()
@@ -168,7 +178,7 @@ def main(
     _logger.info("Options:")
     for k, v in locals().items():
         _logger.info(f"  {k}: {v}")
-    export_all(
+    status = export_all(
         output_dir=output_dir,
         stages=stages,
         run_start_time=run_start_time,
@@ -179,6 +189,11 @@ def main(
         notebook_formats=notebook_formats,
         use_threads=use_threads,
     )
+    if status and not status.get("skills_complete", True):
+        _logger.error(
+            "Export incomplete: some skills were not exported (see manifest.json)"
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

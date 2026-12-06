@@ -42,8 +42,9 @@ def import_skill(
     version numbers. Aliases (e.g. 'champion') are set on the imported versions.
     A version that already exists in the destination skill (same source and content digest)
     is not registered again: it is reused, so repeating an import does not duplicate versions.
-    Each destination version is reused for at most one source version, and a reused version
-    keeps its status and its existing tags (only tags it lacks are added).
+    Each destination version is reused for at most one source version. The export is the
+    source of truth: the skill's description, icons and tags, and each version's status and
+    tags, are set from it (tags not in the export are left as they are).
 
     The import fails (returns None) if any part of it fails: a version, a status, a tag or an
     alias. What was imported before the failure stays in the destination; repeating the import
@@ -81,6 +82,14 @@ def import_skill(
 
         _logger.info(f"Importing skill '{identity}' from: {input_dir}")
 
+        versions = sorted(
+            skill_info.get("versions") or [], key=lambda v: int(v["version"])
+        )
+        # Validate the whole export before anything changes in the destination, so a broken
+        # export never deletes the skill it was meant to replace.
+        for version_info in versions:
+            _validate_version(version_info, input_dir)
+
         if delete_skill:
             delete_skill_util(mlflow_client, name, organization)
 
@@ -99,9 +108,6 @@ def import_skill(
 
         # Maps source version number to destination version number
         version_map: dict[int, int] = {}
-        versions = sorted(
-            skill_info.get("versions") or [], key=lambda v: int(v["version"])
-        )
         dst_versions = search_all_skill_versions(mlflow_client, name, organization)
         # Destination versions already matched to a source version in this import
         claimed: set[int] = set()
@@ -154,17 +160,48 @@ def _create_or_update_skill(
             f"Skill '{format_skill_identity(name, organization)}' already exists: "
             "new versions are added to it"
         )
-        kwargs = {}
-        if description is not None:
-            kwargs["description"] = description
-        if icons is not None:
-            kwargs["icons"] = icons
-        if kwargs:
-            mlflow_client.update_skill(name=name, organization=organization, **kwargs)
+        # The export is the source of truth: an empty description or icons clears them
+        mlflow_client.update_skill(
+            name=name, organization=organization, description=description, icons=icons
+        )
     else:
         mlflow_client.create_skill(
             name=name, organization=organization, description=description, icons=icons
         )
+
+
+def _content_dir(version_info: dict, input_dir: str) -> str:
+    """
+    The exported content directory of an MLflow-hosted version. skill.json is input: its
+    content_path must be a relative path that stays inside the export directory.
+    """
+    content_path = version_info.get("content_path")
+    if not content_path:
+        raise Exception("its content was not exported")
+    # Exports store a POSIX path; older ones may hold an OS-specific one
+    parts = content_path.replace("\\", "/").split("/")
+    if content_path.startswith(("/", "\\")) or ":" in parts[0] or ".." in parts:
+        raise Exception(f"content path '{content_path}' leaves the export directory")
+    root = os.path.realpath(input_dir)
+    content_dir = os.path.realpath(os.path.join(root, *parts))
+    if os.path.commonpath([root, content_dir]) != root or content_dir == root:
+        raise Exception(f"content path '{content_path}' leaves the export directory")
+    if not os.path.isdir(content_dir):
+        raise Exception(f"content directory not found: {content_dir}")
+    return content_dir
+
+
+def _validate_version(version_info: dict, input_dir: str) -> None:
+    """Check an exported version can be imported, without touching the destination."""
+    try:
+        if version_info.get("source_type") == "mlflow":
+            _content_dir(version_info, input_dir)
+        else:
+            _build_source(version_info)
+    except Exception as e:
+        raise Exception(
+            f"version {version_info.get('version')} cannot be imported: {e}"
+        ) from e
 
 
 def _build_source(version_info: dict):
@@ -207,15 +244,7 @@ def _import_version(
         if version_info.get("source_type") == "mlflow":
             from mlflow.genai.skill_content.digest import compute_tree_digest
 
-            content_path = version_info.get("content_path")
-            if not content_path:
-                raise Exception("its content was not exported")
-            # Exports store a POSIX path; older ones may hold an OS-specific one
-            content_dir = os.path.join(
-                input_dir, *content_path.replace("\\", "/").split("/")
-            )
-            if not os.path.isdir(content_dir):
-                raise Exception(f"content directory not found: {content_dir}")
+            content_dir = _content_dir(version_info, input_dir)
             digest = compute_tree_digest(content_dir)
             existing = next(
                 (
@@ -270,8 +299,10 @@ def _import_version(
             f"Imported skill '{identity}' version {src_version} as version {dst_version}"
         )
 
-    # The status of a reused version is left as it is in the destination
-    if not existing and status != initial_status:
+    # The export is the source of truth: a reused version gets the exported status too, so an
+    # alias never lands on a version left deprecated in the destination
+    current_status = str(existing.status) if existing else initial_status
+    if status != current_status:
         try:
             mlflow_client.update_skill_version(
                 name=name,
@@ -282,15 +313,7 @@ def _import_version(
         except Exception as e:
             problems.append(f"status '{status}' on version {dst_version}: {e}")
 
-    # A reused version keeps the tags it has: only missing ones are added
-    existing_tags = dict(existing.tags or {}) if existing else {}
     for key, value in (version_info.get("tags") or {}).items():
-        if key in existing_tags:
-            if existing_tags[key] != value:
-                _logger.info(
-                    f"Keeping tag '{key}' of reused skill '{identity}' version {dst_version}"
-                )
-            continue
         try:
             mlflow_client.set_skill_version_tag(
                 name=name,

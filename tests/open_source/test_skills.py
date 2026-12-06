@@ -412,7 +412,9 @@ def test_export_refuses_content_outside_mlflow_artifacts(
     object.__setattr__(source, "artifact_path", artifact_path)
     object.__setattr__(source, "subpath", subpath)
     client = mock.Mock(tracking_uri="http://localhost:1")
-    with mock.patch("mlflow.artifacts.download_artifacts") as download:
+    with mock.patch(
+        "mlflow.genai.skill_content.fetchers.artifacts.download_artifacts"
+    ) as download:
         with pytest.raises(Exception):
             export_skill_module._download_content(
                 client, _mock_version(1, source), str(tmp_path / "content")
@@ -496,13 +498,13 @@ def test_reused_version_is_claimed_once_and_keeps_its_tags(tmp_path):
     )
     assert (first, second) == (7, 8)
     assert problems == []
-    # The reused version keeps owner=dst and only gains the missing tag
-    reused_tags = [
-        c.kwargs["key"]
+    # The export is the source of truth: the reused version gets the exported tags
+    reused_tags = {
+        c.kwargs["key"]: c.kwargs["value"]
         for c in client.set_skill_version_tag.call_args_list
         if c.kwargs["version"] == 7
-    ]
-    assert reused_tags == ["team"]
+    }
+    assert reused_tags == {"owner": "src", "team": "ml"}
 
 
 def test_import_with_a_failed_alias_fails(tmp_path):
@@ -562,3 +564,134 @@ def test_export_skills_deduplicates_names(tmp_path):
         )
     assert single.call_count == 2
     assert summary["total_skills"] == 2
+
+
+def test_reused_deprecated_version_gets_the_exported_status(tmp_path):
+    from mlflow.entities.skill_source import GitSource
+
+    source = GitSource(url=_GIT_URL, ref="main")
+    existing = _mock_version(3, source, source_type="git", digest=_GIT_DIGEST)
+    existing.status = "deprecated"
+    client = mock.Mock()
+    info = {
+        "version": 1,
+        "source_type": "git",
+        "source": source.to_dict(),
+        "digest": _GIT_DIGEST,
+        "status": "active",
+        "tags": {},
+    }
+    problems = []
+    assert (
+        _import_version(
+            client, "s", "", info, str(tmp_path), [existing], set(), problems
+        )
+        == 3
+    )
+    client.update_skill_version.assert_called_once_with(
+        name="s", version=3, organization="", status="active"
+    )
+    assert problems == []
+
+
+def _write_export(tmp_path, versions, aliases=None):
+    from mlflow_migration.common.io_utils import write_export_file
+
+    write_export_file(
+        str(tmp_path),
+        "skill.json",
+        __file__,
+        {
+            "skill": {
+                "name": "s",
+                "organization": "",
+                "aliases": aliases or {},
+                "versions": versions,
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "content_path", ["../outside", "/etc", "versions/../../outside", "C:/x", "."]
+)
+def test_import_refuses_content_outside_the_export(tmp_path, content_path):
+    import mlflow_migration.skill.import_skill as import_skill_module
+
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    (tmp_path / "outside").mkdir()
+    _write_export(
+        export_dir,
+        [{"version": 1, "source_type": "mlflow", "content_path": content_path}],
+    )
+    client = mock.Mock()
+    with mock.patch.object(import_skill_module, "has_skill_support", return_value=True):
+        assert (
+            import_skill(str(export_dir), delete_skill=True, mlflow_client=client)
+            is None
+        )
+    # Nothing in the destination was touched, the existing skill was not deleted
+    client.delete_skill.assert_not_called()
+    client.create_skill_version.assert_not_called()
+
+
+def test_invalid_export_never_deletes_the_destination_skill(tmp_path):
+    import mlflow_migration.skill.import_skill as import_skill_module
+
+    _write_export(
+        tmp_path,
+        [{"version": 1, "source_type": "mlflow", "content_path": "versions/1/content"}],
+    )
+    client = mock.Mock()
+    with mock.patch.object(import_skill_module, "has_skill_support", return_value=True):
+        assert (
+            import_skill(str(tmp_path), delete_skill=True, mlflow_client=client) is None
+        )
+    client.delete_skill.assert_not_called()
+
+
+def test_reexport_clears_an_earlier_export(tmp_path):
+    (tmp_path / "versions" / "9" / "content").mkdir(parents=True)
+    (tmp_path / "skill.json").write_text("{}")
+    client = mock.Mock()
+    client.get_skill.side_effect = MlflowException("boom")
+    with mock.patch.object(export_skill_module, "has_skill_support", return_value=True):
+        assert export_skill("s", str(tmp_path), mlflow_client=client) is None
+    # The failed export ran before the cleanup, so the old export is untouched...
+    assert (tmp_path / "skill.json").exists()
+    client.get_skill.side_effect = None
+    client.get_skill.return_value = SimpleNamespace(
+        name="s",
+        organization="",
+        aliases={},
+        description=None,
+        icons=None,
+        workspace=None,
+        status="active",
+        tags={},
+        latest_version=None,
+        source_type=None,
+        created_by=None,
+        last_updated_by=None,
+        creation_timestamp=0,
+        last_updated_timestamp=0,
+    )
+    with (
+        mock.patch.object(export_skill_module, "has_skill_support", return_value=True),
+        mock.patch.object(
+            export_skill_module, "search_all_skill_versions", return_value=[]
+        ),
+    ):
+        assert export_skill("s", str(tmp_path), mlflow_client=client) is not None
+    # ...and a successful one leaves only its own content
+    assert not (tmp_path / "versions").exists()
+
+
+def test_export_all_marks_failed_skills_incomplete():
+    from mlflow_migration.bulk.export_all import _skills_complete
+
+    assert _skills_complete({"total_skills": 2, "failed_exports": 0})
+    assert _skills_complete({"unsupported": True})
+    assert not _skills_complete({"failed_exports": 1})
+    assert not _skills_complete({"error": "boom"})

@@ -582,13 +582,13 @@ import-skill --input-dir out
 ```
 
 The import registers the version in the destination skill (creating the skill if needed) and sets the `champion` alias on it, moving the alias from the previous champion if there is one.
-A version that already exists in the destination (same source and content digest) is reused instead of being registered again, so repeating an import or rolling back to an earlier champion does not create duplicate versions. A destination version is reused for at most one source version, and it keeps its status and existing tags (only missing tags are added).
+A version that already exists in the destination (same source and content digest) is reused instead of being registered again, so repeating an import or rolling back to an earlier champion does not create duplicate versions. A destination version is reused for at most one source version. The export is the source of truth: the skill's description, icons and tags, and each version's status and tags, are set from it (tags that are not in the export are left as they are).
 
 #### Version content
 
 How the content of a version is handled depends on where it lives:
 * **MLflow-hosted content** (a version registered from a local directory) is downloaded into the export directory and uploaded to the destination server on import. The destination tracking server must serve artifacts.
-  As in MLflow's own `pull`, the content is only downloaded from an MLflow artifact location: a version whose recorded location is a local path, or whose subpath leaves it, fails the export.
+  The content is downloaded with MLflow's own `pull`: only from a remote MLflow artifact location, never through links or special files, within MLflow's size limit, and verified against the version's recorded digest. A version that fails any of these checks fails the export.
 * **External sources** (Git, OCI or ZIP) are exported by reference. The registry only stores a pointer to them, so the import registers the same source and digest in the destination. No content is copied.
 
 Limitations:
@@ -599,7 +599,8 @@ Limitations:
 Failures:
 * A skill export fails (and `export-skill` exits 1) if the content of any MLflow-hosted version cannot be downloaded, so an export is never reported as complete without its content.
 * A skill import fails (and `import-skill` exits 1) if any part of it fails: a version, a status, a tag or an alias. What was imported before the failure stays in the destination, and repeating the import reuses it.
-* With `--delete-skill true`, an existing skill that cannot be deleted fails the import instead of importing into it.
+* The whole export is checked before anything changes in the destination: every MLflow-hosted version's content must be inside the export directory, and every external source must be valid. With `--delete-skill true`, an export that fails this check never deletes the existing skill, and a skill that cannot be deleted fails the import instead of importing into it.
+* Exporting into a directory that holds an earlier export replaces its `versions` directory and `skill.json`.
 
 ### Export Skill
 
