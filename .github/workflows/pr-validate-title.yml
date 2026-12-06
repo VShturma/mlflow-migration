@@ -1,9 +1,12 @@
 name: Pull request title validator
 on:
-  pull_request:
+  # pull_request_target, so a fork PR gets a token that can post the status. The job only reads
+  # the PR title through the API: it never checks out or runs the PR's code.
+  pull_request_target:
     types:
       - opened
       - edited
+      - reopened
       - synchronize
 
 permissions:
@@ -11,18 +14,26 @@ permissions:
   statuses: write
 
 jobs:
+  # Capabilities: holds untrusted input (the fork PR's title) and a token that can write commit
+  # statuses. It never checks out or executes PR content, so the input cannot reach the token.
   main:
     name: Conventional commit title validation
     runs-on: ubuntu-latest
     steps:
-      - uses: amannn/action-semantic-pull-request@v5
+      # Pinned to the commit of v6.1.2: a third-party action running in a pull_request_target
+      # job with a write-scoped token on fork PR metadata.
+      - uses: amannn/action-semantic-pull-request@2252a14e810aa9b85c2d560bd7070c802206ecf6 # v6.1.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          # Must equal the types commit-message-check.yml accepts for commits
           types: |
-            fix
             feat
+            fix
+            perf
+            refactor
             docs
+            style
             ci
             chore
             build
