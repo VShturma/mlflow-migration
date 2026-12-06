@@ -55,6 +55,9 @@ def _register_local_skill(
             source=_write_skill_dir(tmp_path, name, body), name=name
         )
     except Exception as e:
+        # Only a server that cannot store artifacts is skipped; anything else is a failure
+        if "artifact" not in str(e).lower():
+            raise
         pytest.skip(f"Tracking server cannot host skill content: {e}")
 
 
@@ -946,3 +949,80 @@ def test_export_all_exit_code(tmp_path, status, exit_code):
             export_all_module.main, ["--output-dir", str(tmp_path)]
         )
     assert result.exit_code == exit_code
+
+
+def test_file_store_has_no_skill_registry():
+    client = mock.Mock()
+    client.search_skills.side_effect = NotImplementedError("FileStore")
+    from mlflow_migration.common.skill_utils import server_has_skill_registry
+
+    assert server_has_skill_registry(client) is False
+
+
+@pytest.mark.parametrize("env_uri", [None, "http://from-env:5000"])
+def test_content_pull_restores_the_tracking_uri(tmp_path, monkeypatch, env_uri):
+    import mlflow.tracking._tracking_service.utils as tracking_utils
+    from mlflow.entities.skill_source import MlflowSource
+
+    if env_uri:
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", env_uri)
+    else:
+        monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.setattr(tracking_utils, "_tracking_uri", None)
+    seen = []
+
+    def fake_pull(version, destination):
+        seen.append(mlflow.get_tracking_uri())
+
+    client = mock.Mock(tracking_uri="http://source:5000")
+    version = _mock_version(1, MlflowSource(artifact_path="mlflow-artifacts:/x"))
+    with mock.patch("mlflow.genai.skill_content.pull.pull_skill_version", fake_pull):
+        export_skill_module._download_content(client, version, str(tmp_path / "c"))
+    assert seen == ["http://source:5000"]
+    assert tracking_utils._tracking_uri is None
+    assert os.environ.get("MLFLOW_TRACKING_URI") == env_uri
+
+
+def test_import_refuses_a_string_external_source(tmp_path):
+    from mlflow_migration.skill.import_skill import _validate_version
+
+    with pytest.raises(Exception, match="exported reference"):
+        _validate_version(
+            {"version": 1, "source_type": "git", "source": "/home/u/x.tar.gz"},
+            str(tmp_path),
+        )
+
+
+def test_failed_restore_keeps_the_earlier_export(tmp_path):
+    out, staging = tmp_path / "out", tmp_path / "out" / ".staging"
+    (out / "versions" / "1").mkdir(parents=True)
+    (out / "skill.json").write_text("earlier")
+    (staging / "versions" / "2").mkdir(parents=True)
+    (staging / "skill.json").write_text("new")
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        # Moving the new skill.json in fails, and so does putting the earlier one back
+        if str(src).endswith(os.path.join(".staging", "skill.json")) or str(
+            src
+        ).endswith(os.path.join(".earlier", "skill.json")):
+            raise OSError("locked")
+        return real_replace(src, dst)
+
+    with mock.patch.object(
+        export_skill_module.os, "replace", side_effect=failing_replace
+    ):
+        with pytest.raises(export_skill_module._EarlierExportNotRestored):
+            export_skill_module._replace_export(str(staging), str(out), True)
+    assert (staging / ".earlier" / "skill.json").read_text() == "earlier"
+
+
+def test_has_skill_support_counts_dev_builds():
+    from packaging import version as pkg_version
+    import mlflow_migration.common.version_utils as version_utils
+
+    for v, expected in (("3.18.0.dev0", True), ("3.18.0rc1", True), ("3.17.2", False)):
+        with mock.patch.object(
+            version_utils, "get_mlflow_version", return_value=pkg_version.parse(v)
+        ):
+            assert version_utils.has_skill_support() is expected

@@ -42,7 +42,8 @@ def has_evaluation_dataset_support() -> bool:
 
 def has_skill_support() -> bool:
     """Skill registry - versioned agent skills (3.18.0+)."""
-    return get_mlflow_version() >= version.parse("3.18.0")
+    # release, so 3.18.0 dev and rc builds (which have the registry) count as 3.18.0
+    return get_mlflow_version().release >= (3, 18, 0)
 
 
 def get_version_info() -> dict[str, str | bool]:

@@ -227,11 +227,15 @@ def _build_source(version_info: dict):
 
     source = version_info.get("source")
     source_type = version_info.get("source_type")
-    if source is None or isinstance(source, str):
-        return source
     source_classes = {"git": GitSource, "oci": OCISource, "zip": ZipSource}
     if source_type not in source_classes:
         raise Exception(f"Unsupported skill source type '{source_type}'")
+    # Only a typed reference: a plain string would be resolved by MLflow, possibly as a local
+    # path on this machine, and uploaded instead of registered as a reference
+    if not isinstance(source, dict):
+        raise Exception(
+            f"Skill source of type '{source_type}' must be an exported reference"
+        )
     return source_classes[source_type].from_dict(source)
 
 

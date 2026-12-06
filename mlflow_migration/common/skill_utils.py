@@ -79,6 +79,9 @@ def server_has_skill_registry(client: mlflow.MlflowClient) -> bool:
     try:
         client.search_skills(max_results=1)
         return True
+    except NotImplementedError:
+        # A local file store has no skill registry
+        return False
     except MlflowException as e:
         if e.error_code in ("ENDPOINT_NOT_FOUND", "NOT_IMPLEMENTED"):
             return False

@@ -98,6 +98,7 @@ def export_skill(
         # The export is built in a staging directory beside the output and moved into place
         # only once complete, so a failed re-export leaves an earlier export as it was.
         staging = tempfile.mkdtemp(prefix=".skill-export-", dir=output_dir)
+        keep_staging = False
         try:
             versions_info = [
                 _export_version(mlflow_client, version, staging, identity)
@@ -131,8 +132,12 @@ def export_skill(
                 {"export_alias": alias} if alias else None,
             )
             _replace_export(staging, output_dir, earlier_export)
+        except _EarlierExportNotRestored:
+            keep_staging = True
+            raise
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            if not keep_staging:
+                shutil.rmtree(staging, ignore_errors=True)
 
         _logger.info(f"Successfully exported skill '{identity}'")
         return skill
@@ -207,6 +212,10 @@ def _export_version(
 _TRACKING_URI_LOCK = threading.Lock()
 
 
+class _EarlierExportNotRestored(Exception):
+    """A failed export swap could not put the earlier export back."""
+
+
 def _replace_export(staging: str, output_dir: str, earlier_export: bool) -> None:
     """
     Move a complete export from staging into output_dir, replacing an earlier export.
@@ -230,15 +239,22 @@ def _replace_export(staging: str, output_dir: str, earlier_export: bool) -> None
                     os.path.join(staging, entry), os.path.join(output_dir, entry)
                 )
                 moved_in.append(entry)
-    except BaseException:
-        for entry in moved_in:
-            path = os.path.join(output_dir, entry)
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
-        for entry in moved_aside:
-            os.replace(os.path.join(old, entry), os.path.join(output_dir, entry))
+    except BaseException as e:
+        try:
+            for entry in moved_in:
+                path = os.path.join(output_dir, entry)
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+            for entry in moved_aside:
+                os.replace(os.path.join(old, entry), os.path.join(output_dir, entry))
+        except Exception as restore_error:
+            # Never delete the only copy: the caller keeps the staging directory
+            raise _EarlierExportNotRestored(
+                f"The earlier export could not be put back ({restore_error}); it is kept "
+                f"in '{old}'"
+            ) from e
         raise
 
 
@@ -252,7 +268,7 @@ def _download_content(
     """
     try:
         from mlflow.genai.skill_content.pull import pull_skill_version
-        from mlflow.tracking._tracking_service.utils import _use_tracking_uri
+        import mlflow.tracking._tracking_service.utils as tracking_utils
     except ImportError as e:
         raise Exception(
             f"MLflow {mlflow.__version__} does not provide the skill content API this tool "
@@ -269,8 +285,20 @@ def _download_content(
         shutil.rmtree(content_dir)
     os.makedirs(os.path.dirname(content_dir), exist_ok=True)
 
-    with _TRACKING_URI_LOCK, _use_tracking_uri(mlflow_client.tracking_uri):
-        pull_skill_version(version, content_dir)
+    with _TRACKING_URI_LOCK:
+        # set_tracking_uri changes both the global URI and the MLFLOW_TRACKING_URI variable;
+        # both are put back exactly, so a URI that came from the environment stays in effect.
+        saved_uri = tracking_utils._tracking_uri
+        saved_env = os.environ.get("MLFLOW_TRACKING_URI")
+        tracking_utils.set_tracking_uri(mlflow_client.tracking_uri)
+        try:
+            pull_skill_version(version, content_dir)
+        finally:
+            tracking_utils._tracking_uri = saved_uri
+            if saved_env is None:
+                os.environ.pop("MLFLOW_TRACKING_URI", None)
+            else:
+                os.environ["MLFLOW_TRACKING_URI"] = saved_env
 
 
 @click.command()
